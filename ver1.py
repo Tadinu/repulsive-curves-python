@@ -1,0 +1,604 @@
+from __future__ import annotations
+from dataclasses import dataclass
+from abc import ABC, abstractmethod
+import numpy as np
+import scipy # (not used currently, but may be useful for future enhancements)
+import sys
+import torch
+import matplotlib.pyplot as plt
+import plotly.graph_objects as go
+
+# Set numpy to use double precision
+np.set_printoptions(precision=15)
+
+
+
+
+# ====================================================
+# Representation of a discrete (polygonal) curve
+# ====================================================
+@dataclass
+class Curve:
+    """
+    Discrete polygonal curve represented by ordered vertices.
+
+    Geometry (points) may change over time, but topology (ordering, closed/open)
+    is fixed.
+    """
+    points: np.ndarray          # shape (N, dim); ordered vertices
+    closed: bool = True         # whether last vertex connects to first
+
+    def __init__(self, points: np.ndarray, closed: bool = True):
+        # Make a defensive copy and enforce float64
+        self.points = np.array(points, dtype=np.float64, copy=True)
+        self.closed = bool(closed)
+
+    def copy(self) -> "Curve":
+        """Return a deep copy of the curve."""
+        return Curve(self.points.copy(), self.closed)
+
+    @property
+    def N(self) -> int:
+        """Number of vertices."""
+        return self.points.shape[0]
+
+    @property
+    def dim(self) -> int:
+        """Ambient dimension (2 or 3 typically)."""
+        return self.points.shape[1]
+
+    def edges(self) -> np.ndarray:
+        """
+        Return the topological edge list of the curve.
+
+        Returns
+        -------
+        edges : ndarray of shape (M, 2)
+            Each row (i, j) represents an edge connecting vertex i to vertex j.
+            - If closed=True: M = N, edges are (0,1), (1,2), ..., (N-1,0)
+            - If closed=False: M = N-1, edges are (0,1), ..., (N-2,N-1)
+
+        Notes
+        -----
+        This method encodes topology only. It does not depend on geometry
+        (edge lengths, distances, etc.).
+        """
+        N = self.N
+        if self.closed:
+            return np.column_stack((np.arange(N), (np.arange(N) + 1) % N))
+        else:
+            return np.column_stack((np.arange(N - 1), np.arange(N - 1) + 1))
+    
+
+
+
+
+
+@dataclass(frozen=True)
+class CurveTopology:
+    """
+    Topology cache for a polygonal curve with fixed N and closed/open flag.
+
+    Stores:
+      - e0, e1: endpoints of each edge (M,)
+      - I, J: arrays of edge indices for all non-adjacent pairs with I < J (P,)
+    """
+    N: int
+    closed: bool
+    e0: np.ndarray   # (M,)
+    e1: np.ndarray   # (M,)
+    I: np.ndarray    # (P,) non-adjacent edge pair indices, I<J
+    J: np.ndarray    # (P,)
+
+    @classmethod
+    def from_curve(cls, curve: "Curve") -> "CurveTopology":
+        N = int(curve.N)
+        closed = bool(curve.closed)
+
+        # edges (M,2)
+        E = curve.edges().astype(np.int64)
+        e0 = E[:, 0]
+        e1 = E[:, 1]
+        M = E.shape[0]
+
+        # adjacency matrix between edges: share any endpoint
+        adj = (
+            (e0[:, None] == e0[None, :]) |
+            (e0[:, None] == e1[None, :]) |
+            (e1[:, None] == e0[None, :]) |
+            (e1[:, None] == e1[None, :])
+        )
+
+        # only take upper triangle pairs (i<j) AND non-adjacent
+        iu, ju = np.triu_indices(M, k=1)
+        keep = ~adj[iu, ju]
+        I = iu[keep].astype(np.int64)
+        J = ju[keep].astype(np.int64)
+
+        return cls(N=N, closed=closed, e0=e0, e1=e1, I=I, J=J)
+    
+class Kernel(ABC):
+    """Vectorized vertex-vertex kernel. Returns K(P) with shape (N,N)."""
+
+    @abstractmethod
+    def K(self, P: torch.Tensor) -> torch.Tensor:
+        ...
+
+@dataclass(frozen=True)
+class CoulombKernel(Kernel):
+    alpha: float = 0.5
+    eps: float = 1e-12
+
+    def K(self, P: torch.Tensor) -> torch.Tensor:
+        # P: (N,dim)
+        diff = P[:, None, :] - P[None, :, :]                 # (N,N,dim)
+        r = torch.linalg.norm(diff, dim=-1).clamp_min(self.eps)  # (N,N)
+        return r.pow(-self.alpha)
+
+@dataclass
+class Energy:
+    kernel: Kernel
+    topo: CurveTopology
+    device: str | None = None
+    dtype: torch.dtype = torch.float64
+
+    def __post_init__(self):
+        dev = torch.device(self.device) if self.device is not None else (
+            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        )
+        self._dev = dev
+
+        # cache topology tensors on device
+        self._e0 = torch.as_tensor(self.topo.e0, device=dev, dtype=torch.long)
+        self._e1 = torch.as_tensor(self.topo.e1, device=dev, dtype=torch.long)
+        self._I  = torch.as_tensor(self.topo.I,  device=dev, dtype=torch.long)
+        self._J  = torch.as_tensor(self.topo.J,  device=dev, dtype=torch.long)
+
+    def _energy_torch(self, P: torch.Tensor) -> torch.Tensor:
+        """
+        P: (N,dim) on self._dev with self.dtype
+        returns: scalar torch tensor
+        """
+        e0, e1, I, J = self._e0, self._e1, self._I, self._J
+
+        # edge lengths L (M,)
+        seg = P[e1] - P[e0]
+        L = torch.linalg.norm(seg, dim=-1)
+
+        # K (N,N)
+        K = self.kernel.K(P)
+
+        # endpoints for each pair (P,)
+        a0, a1 = e0[I], e1[I]
+        b0, b1 = e0[J], e1[J]
+
+        # 4-corner average kernel per pair (P,)
+        KIJ = 0.25 * (K[a0, b0] + K[a0, b1] + K[a1, b0] + K[a1, b1])
+
+        # weights per pair (P,)
+        W_IJ = L[I] * L[J]
+
+        # multiply by 2 to account for (I,J) and (J,I) in the full double sum
+        return 2.0 * torch.sum(KIJ * W_IJ)
+
+    def value(self, curve: "Curve") -> float:
+        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype)
+        with torch.no_grad():
+            E = self._energy_torch(P)
+        return float(E.item())
+
+    def grad(self, curve: "Curve") -> np.ndarray:
+        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype).clone().detach()
+        P.requires_grad_(True)
+        E = self._energy_torch(P)
+        E.backward()
+        return P.grad.detach().cpu().numpy()
+
+    # Optional convenience (often faster than calling value() then grad())
+    def value_and_grad(self, curve: "Curve") -> tuple[float, np.ndarray]:
+        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype).clone().detach()
+        P.requires_grad_(True)
+        E = self._energy_torch(P)
+        E.backward()
+        return float(E.item()), P.grad.detach().cpu().numpy()
+
+
+
+
+
+
+# ================================================
+# Inner products (determine descent directions)
+# ================================================
+class InnerProduct(ABC):
+    @abstractmethod
+    def descent_direction(self, curve: Curve, grad: np.ndarray) -> np.ndarray:
+        # Given a polygonal curve and the L2 gradient (w.r.t vertex coordinates) of an energy 
+        # functional at that curve, return the descent direction according to this inner product
+        ...
+
+class L2InnerProduct(InnerProduct):
+    def descent_direction(self, curve: Curve, grad: np.ndarray) -> np.ndarray:
+        return grad
+    
+# look up if there are inner product classes already present in numpy (and we can inherit from them)
+
+
+
+class Integrator(ABC):
+    @abstractmethod
+    def step(self, curve: Curve, direction: np.ndarray) -> Curve:
+        ...
+
+# @dataclass
+# class ExplicitEuler:
+#     step_size: float = 1e-2
+#     def step(self, curve: Curve, direction: np.ndarray) -> Curve:
+#         new_pts = curve.points - self.step_size * direction
+#         return Curve(new_pts, closed=curve.closed)
+    
+
+
+
+
+
+def resample_by_arclength(points: np.ndarray,
+                          N: int,
+                          closed: bool,
+                          keep_ends: bool = True,
+                          eps: float = 1e-12) -> np.ndarray:
+    P = np.asarray(points, dtype=np.float64)
+    # wrap for closed
+    Pw = np.vstack([P, P[0]]) if closed else P
+    seg = Pw[1:] - Pw[:-1]
+    L = np.linalg.norm(seg, axis=1)
+    good = L > eps
+    if not np.all(good):
+        keep_idx = np.r_[True, good]
+        Pw = Pw[keep_idx]
+        seg = Pw[1:] - Pw[:-1]
+        L = np.linalg.norm(seg, axis=1)
+        if L.size == 0:
+            return P.copy()
+
+    s = np.concatenate([[0.0], np.cumsum(L)])
+    total = s[-1]
+    if total <= eps:
+        return P.copy()
+
+    if closed:
+        targets = np.linspace(0.0, total, N+1)[:-1]
+    else:
+        targets = np.linspace(0.0, total, N)
+
+    idx = np.searchsorted(s, targets, side='right') - 1
+    idx = np.clip(idx, 0, len(L)-1)
+    u = (targets - s[idx]) / L[idx]
+    Q = Pw[idx] + seg[idx] * u[:, None]
+    if not closed and keep_ends and N >= 2:
+        Q[0]  = Pw[0]
+        Q[-1] = Pw[-1]
+    return Q
+
+
+
+
+
+@dataclass
+class ExplicitEuler:
+    step_size: float = 1e-2
+    keep_endpoints: bool = True  # only relevant for open curves
+
+    def step(self, curve: Curve, direction: np.ndarray) -> Curve:
+        # Euler update
+        new_pts = curve.points - self.step_size * direction
+        # Resample every step, keep same N
+        new_pts = resample_by_arclength(
+            new_pts,
+            N=curve.N,
+            closed=curve.closed,
+            keep_ends=(self.keep_endpoints and not curve.closed)
+        )
+        return Curve(new_pts, closed=curve.closed)
+
+
+
+
+# ---------- helpers ----------
+def total_length(points: np.ndarray, closed: bool) -> float:
+    N = points.shape[0]
+    e0 = np.arange(N if closed else N-1)
+    e1 = (e0 + 1) % N if closed else (e0 + 1)
+    seg = points[e1] - points[e0]
+    return np.linalg.norm(seg, axis=1).sum()
+
+def project_length_uniform(points: np.ndarray, closed: bool, L0: float, anchor="centroid"):
+    L = total_length(points, closed)
+    if L <= 0: 
+        return points
+    s = L0 / L
+    if anchor == "centroid":
+        c = points.mean(axis=0, keepdims=True)
+    elif anchor == "first":
+        c = points[0:1]
+    elif anchor == "last":
+        c = points[-1:]
+    else:
+        c = points.mean(axis=0, keepdims=True)
+    return c + s * (points - c)
+
+
+@dataclass
+class ProjectedEuler(ExplicitEuler):
+    L0: float | None = None
+    anchor: str = "centroid"          # 'centroid' | 'first' | 'last'
+    fix_endpoints: bool = False       # for open curves
+
+    def step(self, curve: Curve, direction: np.ndarray) -> Curve:
+        new_pts = curve.points - self.step_size * direction
+
+        # optional: keep endpoints fixed on open curves
+        if self.fix_endpoints and not curve.closed:
+            new_pts[0]  = curve.points[0]
+            new_pts[-1] = curve.points[-1]
+
+        # length projection
+        if self.L0 is not None:
+            new_pts = project_length_uniform(new_pts, curve.closed, self.L0, self.anchor)
+
+            # if you fixed endpoints, re-impose them after scaling
+            if self.fix_endpoints and not curve.closed:
+                new_pts[0]  = curve.points[0]
+                new_pts[-1] = curve.points[-1]
+
+                
+        new_pts = resample_by_arclength(
+            new_pts,
+            N=curve.N,
+            closed=curve.closed,
+            keep_ends=(self.keep_endpoints and not curve.closed)
+        )
+        return Curve(new_pts, closed=curve.closed)
+
+
+
+# ===========
+# Simulation
+# ===========
+@dataclass
+class GradientFlow:
+    energy: Energy
+    inner_product: InnerProduct
+    integrator: Integrator
+    T: int = 100
+    verbose: bool = True
+
+    def generate_traj(self, curve0: Curve) -> np.ndarray:
+        traj = np.empty((self.T + 1, curve0.N, curve0.dim), dtype=curve0.points.dtype)
+        curve = curve0.copy()
+        traj[0] = curve.points
+        for t in range(1, self.T + 1):
+            grad = self.energy.grad(curve)
+            direction = self.inner_product.descent_direction(curve, grad)
+            curve = self.integrator.step(curve, direction)
+            traj[t] = curve.points
+            if self.verbose:
+                val = self.energy.value(curve)
+                print(f"Iteration {t}/{self.T} complete — E = {val:.6e}")
+        return traj
+
+
+
+
+
+# -------------
+# Test shapes
+# -------------
+def arc_points(N=200):
+    t = np.linspace(0, 3*np.pi/2, N, endpoint=False)
+    x = np.cos(t); y = np.sin(t); z = np.zeros_like(t)
+    return np.stack([x, y, z], axis=1)
+
+def trefoil_points(N=200):
+    t = np.linspace(0, 2*np.pi, N, endpoint=False)
+    x = (2 + np.cos(3*t)) * np.cos(2*t)
+    y = (2 + np.cos(3*t)) * np.sin(2*t)
+    z = np.sin(3*t)
+    return np.stack([x, y, z], axis=1)
+
+def torus_points(N=200, R=-0.5, r=-1.1, p=5, q=-1.2):
+    t = np.linspace(0, 2*np.pi, N, endpoint=False)
+    x = (R + r*np.cos(q*t)) * np.cos(p*t)
+    y = (R + r*np.cos(q*t)) * np.sin(p*t)
+    z = r*np.sin(q*t)
+    return np.stack([x, y, z], axis=1)
+
+def lissajous_points(N=200, n1=-5, n2=-4.3, n3=0.9, phi1=3.05, phi2=-1, phi3=3.1):
+    t = np.linspace(0, 2*np.pi, N, endpoint=False)
+    x = np.cos(n1*t+phi1)
+    y = np.cos(n2*t+phi2)
+    z = np.cos(n3*t+phi3)
+    return np.stack([x, y, z], axis=1)
+
+# ---------------
+# Plot (unchanged)
+# ---------------
+def visualize_trajectory(
+    traj,
+    closed=True,
+    show_vertices=False,
+    vertex_size=4,
+    vertex_color="rgb(30,144,255)",
+    line_width=5,
+    line_color="blue",
+    frame_ms=100,
+    fps=None,
+    pad_fraction=0.05,
+):
+    if fps is not None and fps > 0:
+        frame_ms = int(1000 / fps)
+    P, N, _ = traj.shape
+
+    xyz_min = traj.min(axis=(0, 1))
+    xyz_max = traj.max(axis=(0, 1))
+    span = xyz_max - xyz_min
+    R = 0.5 * float(span.max()) or 1.0
+    center = (xyz_min + xyz_max) / 2.0
+    R *= (1.0 + pad_fraction)
+    rx = [float(center[0] - R), float(center[0] + R)]
+    ry = [float(center[1] - R), float(center[1] + R)]
+    rz = [float(center[2] - R), float(center[2] + R)]
+
+    def close_curve(curve):
+        return np.vstack([curve, curve[0]]) if closed else curve
+
+    frames = []
+    for t in range(P):
+        curve = close_curve(traj[t])
+        traces = [go.Scatter3d(
+            x=curve[:,0], y=curve[:,1], z=curve[:,2],
+            mode="lines", line=dict(color=line_color, width=line_width),
+            showlegend=False)]
+        if show_vertices:
+            verts = traj[t] if closed else curve
+            traces.append(go.Scatter3d(
+                x=verts[:,0], y=verts[:,1], z=verts[:,2],
+                mode="markers", marker=dict(size=vertex_size, color=vertex_color),
+                showlegend=False))
+        frames.append(go.Frame(data=traces, name=str(t)))
+
+    curve0 = close_curve(traj[0])
+    init_traces = [go.Scatter3d(
+        x=curve0[:,0], y=curve0[:,1], z=curve0[:,2],
+        mode="lines", line=dict(color=line_color, width=line_width),
+        showlegend=False)]
+    if show_vertices:
+        verts0 = traj[0] if closed else curve0
+        init_traces.append(go.Scatter3d(
+            x=verts0[:,0], y=verts0[:,1], z=verts0[:,2],
+            mode="markers", marker=dict(size=vertex_size, color=vertex_color),
+            showlegend=False))
+
+    fig = go.Figure(
+        data=init_traces,
+        layout=go.Layout(
+            scene=dict(xaxis=dict(range=rx, autorange=False),
+                       yaxis=dict(range=ry, autorange=False),
+                       zaxis=dict(range=rz, autorange=False),
+                       aspectmode="cube"),
+            updatemenus=[dict(
+                type="buttons",
+                buttons=[
+                    dict(label="Play", method="animate",
+                         args=[None, dict(frame=dict(duration=frame_ms, redraw=True),
+                                          fromcurrent=True, mode="immediate")]),
+                    dict(label="Pause", method="animate",
+                         args=[[None], dict(frame=dict(duration=0, redraw=False),
+                                            mode="immediate")]),
+                ]
+            )]
+        ),
+        frames=frames
+    )
+    fig.update_layout(
+        sliders=[{
+            "steps": [{"args": [[str(t)], {"frame": {"duration": 0, "redraw": True},
+                                           "mode": "immediate"}],
+                       "label": str(t), "method": "animate"} for t in range(P)],
+            "currentvalue": {"prefix": "Iteration: "}
+        }]
+    )
+    fig.show()
+
+
+
+from pathlib import Path
+
+def save_traj(traj, base="traj", compressed=True):
+    """
+    Save traj to a unique filename.
+    Returns the full filepath used.
+    - If compressed=True: writes .npz (smaller on disk)
+    - Else: writes .npy (fastest)
+    """
+    ext = ".npz" if compressed else ".npy"
+    stem = Path(base).with_suffix("").name
+    parent = Path(base).parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    # pick a unique path: stem.ext, stem_001.ext, stem_002.ext, ...
+    cand = parent / f"{stem}{ext}"
+    k = 1
+    while cand.exists():
+        cand = parent / f"{stem}_{k:03d}{ext}"
+        k += 1
+
+    if compressed:
+        np.savez_compressed(cand, traj=traj)
+    else:
+        np.save(cand, traj)
+    return str(cand)
+
+def load_traj(path):
+    """
+    Load traj saved by save_traj(...).
+    Works for both .npz (compressed) and .npy.
+    """
+    path = Path(path)
+    if path.suffix == ".npz":
+        return np.load(path)["traj"]
+    else:  # ".npy"
+        return np.load(path)
+
+def sample_every_kth_frame(traj, k, include_last=False):
+    """
+    Return a downsampled trajectory keeping frames 0, k, 2k, ...
+    
+    Parameters
+    ----------
+    traj : array-like, shape (P, N, d)
+        Full trajectory.
+    k : int
+        Keep every k-th frame (k >= 1).
+    include_last : bool, default False
+        If True and the last frame isn't already included by the stride,
+        append it to the result.
+
+    Returns
+    -------
+    traj_sub : ndarray
+        Downsampled trajectory.
+    """
+    traj = np.asarray(traj)
+    if k <= 0:
+        raise ValueError("k must be a positive integer")
+    sub = traj[::k]
+    if include_last and (sub.shape[0] == 0 or not np.shares_memory(sub[-1], traj[-1])):
+        # append the final frame if not already included
+        sub = np.concatenate([sub, traj[-1:]], axis=0)
+    return sub
+
+# ------------
+# Example run
+# ------------
+if __name__ == "__main__":
+    N = 80
+    pts = trefoil_points(N)
+    curve0 = Curve(pts, closed=False)
+
+    topo = CurveTopology.from_curve(curve0)
+    kernel = CoulombKernel(alpha=2.0)
+    energy = Energy(kernel=kernel, topo=topo, device=None)
+    inner = L2InnerProduct()
+    stepper = ProjectedEuler(step_size=2e-3, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
+    sim = GradientFlow(energy, inner, stepper, T=10000, verbose=True)
+
+    #energy.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=True))
+    traj = sim.generate_traj(curve0)
+    fname = save_traj(traj, base="outputs/trefoil_traj", compressed=True)
+    #traj = load_traj("outputs/lissajous_traj_004.npz")
+    light_traj = sample_every_kth_frame(traj, k=100, include_last=True)
+    visualize_trajectory(light_traj, closed=False, show_vertices=True, fps=23)
+
+
+    #NOTE: USE L-BFGS FROM TORCH!!!
