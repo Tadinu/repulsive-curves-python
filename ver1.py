@@ -15,22 +15,32 @@ np.set_printoptions(precision=15)
 
 
 # ====================================================
-# Representation of a discrete (polygonal) curve
+# Representation of a discrete curve 
 # ====================================================
 @dataclass
 class Curve:
     """
-    Discrete polygonal curve represented by ordered vertices.
+    Representation of a curve by ordered vertices (polygonal chain).
 
-    Geometry (points) may change over time, but topology (ordering, closed/open)
-    is fixed.
+    Geometry (vertex coordinates) may change over time, but topology (vertex ordering, closed/open)
+    is fixed. The number of vertices N is also fixed.
     """
-    points: np.ndarray          # shape (N, dim); ordered vertices
+    points: np.ndarray          # shape (N, dim); ordered vertices (where dim is the ambient dimension)
     closed: bool = True         # whether last vertex connects to first
 
     def __init__(self, points: np.ndarray, closed: bool = True):
-        # Make a defensive copy and enforce float64
-        self.points = np.array(points, dtype=np.float64, copy=True)
+        """
+        Parameters
+        ----------
+        points : np.ndarray, shape (N, d)
+            Vertex coordinates (should have dtype float64). Stored *by reference* for memory reasons.
+            Each position (row) in the array should be distinct. Curve is formed by connecting points in order.
+            An open curve should have at least 2 vertices; a closed curve at least 3. Finally, dim should be at least 2.
+            
+        closed : bool, optional
+            Whether the curve is closed.
+        """
+        self.points = points
         self.closed = bool(closed)
 
     def copy(self) -> "Curve":
@@ -49,57 +59,50 @@ class Curve:
 
     def edges(self) -> np.ndarray:
         """
-        Return the topological edge list of the curve.
+        Return the edge list of the curve.
 
         Returns
         -------
-        edges : ndarray of shape (M, 2)
-            Each row (i, j) represents an edge connecting vertex i to vertex j.
+        edges : np.ndarray, shape (M, 2)
+            Each row (i, j) represents an edge connecting vertex i to vertex j (where i and j are row indices in self.points).
             - If closed=True: M = N, edges are (0,1), (1,2), ..., (N-1,0)
             - If closed=False: M = N-1, edges are (0,1), ..., (N-2,N-1)
 
         Notes
         -----
-        This method encodes topology only. It does not depend on geometry
-        (edge lengths, distances, etc.).
+        This method encodes connectivity only.
         """
         N = self.N
         if self.closed:
-            return np.column_stack((np.arange(N), (np.arange(N) + 1) % N))
+            idx = np.arange(N)
+            return np.column_stack((idx, (idx + 1) % N))
         else:
-            return np.column_stack((np.arange(N - 1), np.arange(N - 1) + 1))
+            idx = np.arange(N - 1)
+            return np.column_stack((idx, idx + 1))
     
+    def nonadjacent_edges(self, edges: np.ndarray) -> np.ndarray:
+        """
+        Return all unordered pairs of non-adjacent edges (I, J).
 
+        Parameters
+        ----------
+        edges : np.ndarray, shape (M, 2)
+            Edge list corresponding to this Curve. Passed by reference for efficiency (to reduce the number of calls to self.edges()).
 
-
-
-
-@dataclass(frozen=True)
-class CurveTopology:
-    """
-    Topology cache for a polygonal curve with fixed N and closed/open flag.
-
-    Stores:
-      - e0, e1: endpoints of each edge (M,)
-      - I, J: arrays of edge indices for all non-adjacent pairs with I < J (P,)
-    """
-    N: int
-    closed: bool
-    e0: np.ndarray   # (M,)
-    e1: np.ndarray   # (M,)
-    I: np.ndarray    # (P,) non-adjacent edge pair indices, I<J
-    J: np.ndarray    # (P,)
-
-    @classmethod
-    def from_curve(cls, curve: "Curve") -> "CurveTopology":
-        N = int(curve.N)
-        closed = bool(curve.closed)
-
+        Returns
+        -------
+        pairs : np.ndarray, shape (P, 2)
+            Each row (I, J) represents a non-adjacent pair of edges.
+            I, J are row indices in the Curve's edge list and satisfy I < J. 
+        
+        Notes
+        -----
+        Two edges are considered adjacent if they share at least one vertex.
+        """
         # edges (M,2)
-        E = curve.edges().astype(np.int64)
-        e0 = E[:, 0]
-        e1 = E[:, 1]
-        M = E.shape[0]
+        e0 = edges[:, 0]
+        e1 = edges[:, 1]
+        M = edges.shape[0]
 
         # adjacency matrix between edges: share any endpoint
         adj = (
@@ -112,13 +115,19 @@ class CurveTopology:
         # only take upper triangle pairs (i<j) AND non-adjacent
         iu, ju = np.triu_indices(M, k=1)
         keep = ~adj[iu, ju]
-        I = iu[keep].astype(np.int64)
-        J = ju[keep].astype(np.int64)
+        I_all = iu[keep]
+        J_all = ju[keep]
 
-        return cls(N=N, closed=closed, e0=e0, e1=e1, I=I, J=J)
-    
+        return np.column_stack((I_all, J_all)) # (P,2)
+
+
+
+
+# ============================================================================
+# Vectorized kernels (PyTorch implementation for interfacing with autograd)
+# ============================================================================
 class Kernel(ABC):
-    """Vectorized vertex-vertex kernel. Returns K(P) with shape (N,N)."""
+    """Vectorized vertex-vertex kernel. Returns kernel matrix K(P) of shape (N,N), where P is an (N, dim) torch.Tensor of N dim-dimensional vertices."""
 
     @abstractmethod
     def K(self, P: torch.Tensor) -> torch.Tensor:
@@ -126,7 +135,7 @@ class Kernel(ABC):
 
 @dataclass(frozen=True)
 class CoulombKernel(Kernel):
-    alpha: float = 0.5
+    alpha: float = 2.0
     eps: float = 1e-12
 
     def K(self, P: torch.Tensor) -> torch.Tensor:
@@ -135,31 +144,28 @@ class CoulombKernel(Kernel):
         r = torch.linalg.norm(diff, dim=-1).clamp_min(self.eps)  # (N,N)
         return r.pow(-self.alpha)
 
-@dataclass
+
+
+
+
+
+
+
+@dataclass(frozen=True)
 class Energy:
     kernel: Kernel
-    topo: CurveTopology
-    device: str | None = None
-    dtype: torch.dtype = torch.float64
+    device: str
 
-    def __post_init__(self):
-        dev = torch.device(self.device) if self.device is not None else (
-            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-        )
-        self._dev = dev
-
-        # cache topology tensors on device
-        self._e0 = torch.as_tensor(self.topo.e0, device=dev, dtype=torch.long)
-        self._e1 = torch.as_tensor(self.topo.e1, device=dev, dtype=torch.long)
-        self._I  = torch.as_tensor(self.topo.I,  device=dev, dtype=torch.long)
-        self._J  = torch.as_tensor(self.topo.J,  device=dev, dtype=torch.long)
-
-    def _energy_torch(self, P: torch.Tensor) -> torch.Tensor:
+    def _energy_torch(self, P: torch.Tensor, edges: torch.Tensor, nonadjacent_edges: torch.Tensor) -> torch.Tensor:
         """
-        P: (N,dim) on self._dev with self.dtype
+        P: (N,dim) on self.device
         returns: scalar torch tensor
         """
-        e0, e1, I, J = self._e0, self._e1, self._I, self._J
+
+        e0 = edges[:, 0]
+        e1 = edges[:, 1]
+        I = nonadjacent_edges[:, 0]
+        J = nonadjacent_edges[:, 1]
 
         # edge lengths L (M,)
         seg = P[e1] - P[e0]
@@ -182,26 +188,58 @@ class Energy:
         return 2.0 * torch.sum(KIJ * W_IJ)
 
     def value(self, curve: "Curve") -> float:
-        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype)
+        edges_np = curve.edges()
+        nonadj_edges_np = curve.nonadjacent_edges(edges_np)
+        
+        P = torch.as_tensor(curve.points, device=self.device)
+        edges = torch.as_tensor(edges_np, device=self.device)
+        nonadjacent_edges = torch.as_tensor(nonadj_edges_np, device=self.device)
+
         with torch.no_grad():
-            E = self._energy_torch(P)
-        return float(E.item())
+            E = self._energy_torch(P, edges, nonadjacent_edges)
+        return E.item()
 
     def grad(self, curve: "Curve") -> np.ndarray:
-        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype).clone().detach()
-        P.requires_grad_(True)
-        E = self._energy_torch(P)
-        E.backward()
-        return P.grad.detach().cpu().numpy()
+        _, g = self.value_and_grad(curve)
+        return g
 
     # Optional convenience (often faster than calling value() then grad())
     def value_and_grad(self, curve: "Curve") -> tuple[float, np.ndarray]:
-        P = torch.as_tensor(curve.points, device=self._dev, dtype=self.dtype).clone().detach()
-        P.requires_grad_(True)
-        E = self._energy_torch(P)
-        E.backward()
-        return float(E.item()), P.grad.detach().cpu().numpy()
+        edges_np = curve.edges()
+        nonadj_edges_np = curve.nonadjacent_edges(edges_np)
 
+        P = torch.as_tensor(curve.points, device=self.device).detach().clone()
+        edges = torch.as_tensor(edges_np, device=self.device)
+        nonadjacent_edges = torch.as_tensor(nonadj_edges_np, device=self.device)
+
+        P.requires_grad_(True)
+        E = self._energy_torch(P, edges, nonadjacent_edges)
+        E.backward()
+        return E.item(), P.grad.detach().cpu().numpy()
+    
+    def grad_check(self, curve: Curve, perturbation: Curve):
+        """Numerical gradient check for debugging."""
+        num_samples = 50
+        h_grid = np.logspace(-8, 2, num_samples, endpoint=True)
+        absolute_errors = []
+        pts = curve.points
+        per_pts = perturbation.points
+
+        analytical_dir_deriv = np.vdot(self.grad(curve), per_pts)
+
+        for (i, h) in enumerate(h_grid):
+            numerical_dir_deriv = (self.value(Curve(pts + h * per_pts, curve.closed)) - self.value(curve)) / h
+            absolute_errors.append(np.abs(analytical_dir_deriv - numerical_dir_deriv))
+        
+        # Plot: log-log scale
+        plt.figure(figsize=(6,4))
+        plt.loglog(h_grid, h_grid, color="red", linestyle="--", label="O(h)")
+        plt.loglog(h_grid, absolute_errors, color="blue")
+        plt.xlabel("Step size $h$")
+        plt.ylabel("Forward difference error")
+        plt.title("Error in directional derivative approximation")
+        plt.grid(True, which="both", ls="--", linewidth=0.7)
+        plt.show()
 
 
 
@@ -286,7 +324,7 @@ def resample_by_arclength(points: np.ndarray,
 
 @dataclass
 class ExplicitEuler:
-    step_size: float = 1e-2
+    step_size: float = 1e-5
     keep_endpoints: bool = True  # only relevant for open curves
 
     def step(self, curve: Curve, direction: np.ndarray) -> Curve:
@@ -370,6 +408,7 @@ class GradientFlow:
     energy: Energy
     inner_product: InnerProduct
     integrator: Integrator
+    LBFGS: bool = False      # whether to use L-BFGS (else gradient descent)
     T: int = 100
     verbose: bool = True
 
@@ -377,6 +416,47 @@ class GradientFlow:
         traj = np.empty((self.T + 1, curve0.N, curve0.dim), dtype=curve0.points.dtype)
         curve = curve0.copy()
         traj[0] = curve.points
+
+        if self.LBFGS:
+            device = self.energy.device
+
+            # Topology is fixed; precompute once
+            edges_np = curve.edges()
+            nonadj_np = curve.nonadjacent_edges(edges_np)
+
+            edges = torch.as_tensor(edges_np, device=device, dtype=torch.long)
+            nonadj = torch.as_tensor(nonadj_np, device=device, dtype=torch.long)
+
+            # Parameter we optimize
+            P = torch.as_tensor(curve.points, device=device, dtype=torch.float64).clone().detach()
+            P.requires_grad_(True)
+
+            optimizer = torch.optim.LBFGS(
+                [P],
+                lr=0.1,
+                max_iter=10,
+                line_search_fn="strong_wolfe",
+            )
+
+            def closure():
+                optimizer.zero_grad(set_to_none=True)
+                E = self.energy._energy_torch(P, edges, nonadj)
+                E.backward()
+                return E
+
+            for t in range(1, self.T + 1):
+                E = optimizer.step(closure)  # runs line search / internal iters
+
+                # sync torch → numpy curve storage (keep same array object if you want)
+                curve.points[...] = P.detach().cpu().numpy()
+
+                traj[t] = curve.points
+                if self.verbose:
+                    print(f"Iteration {t}/{self.T} complete — E = {float(E):.6e}")
+
+            return traj
+        
+        # else: explicit Euler gradient descent
         for t in range(1, self.T + 1):
             grad = self.energy.grad(curve)
             direction = self.inner_product.descent_direction(curve, grad)
@@ -534,7 +614,7 @@ def save_traj(traj, base="traj", compressed=True):
         k += 1
 
     if compressed:
-        np.savez_compressed(cand, traj=traj)
+        np.savez_compressed(cand, points=traj)
     else:
         np.save(cand, traj)
     return str(cand)
@@ -546,7 +626,7 @@ def load_traj(path):
     """
     path = Path(path)
     if path.suffix == ".npz":
-        return np.load(path)["traj"]
+        return np.load(path)["points"]
     else:  # ".npy"
         return np.load(path)
 
@@ -582,23 +662,39 @@ def sample_every_kth_frame(traj, k, include_last=False):
 # Example run
 # ------------
 if __name__ == "__main__":
-    N = 80
-    pts = trefoil_points(N)
-    curve0 = Curve(pts, closed=False)
 
-    topo = CurveTopology.from_curve(curve0)
+    traj = np.load("freedman-he-wang-600.npz")["points"]
+    curve0 = Curve(traj, closed=True)
+
     kernel = CoulombKernel(alpha=2.0)
-    energy = Energy(kernel=kernel, topo=topo, device=None)
+    energy = Energy(kernel=kernel, device="cpu")
     inner = L2InnerProduct()
-    stepper = ProjectedEuler(step_size=2e-3, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
-    sim = GradientFlow(energy, inner, stepper, T=10000, verbose=True)
+    stepper = ProjectedEuler(step_size=5e-6, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
+    sim = GradientFlow(energy, inner, stepper, LBFGS=True, T=200, verbose=True)
 
     #energy.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=True))
     traj = sim.generate_traj(curve0)
-    fname = save_traj(traj, base="outputs/trefoil_traj", compressed=True)
-    #traj = load_traj("outputs/lissajous_traj_004.npz")
-    light_traj = sample_every_kth_frame(traj, k=100, include_last=True)
-    visualize_trajectory(light_traj, closed=False, show_vertices=True, fps=23)
+    #traj = load_traj("outputs/freedman_traj_600_coulomb_FIRSTTEST.npz")
+    #fname = save_traj(traj, base="outputs/freedman_traj_600_coulomb_FIRSTTEST", compressed=True)
+    light_traj = sample_every_kth_frame(traj, k=5, include_last=True)
+    visualize_trajectory(traj, closed=True, show_vertices=True, fps=23)
+
+    # N = 50
+    # pts = trefoil_points(N)
+    # curve0 = Curve(pts, closed=False)
+
+    # kernel = CoulombKernel(alpha=2.0)
+    # energy = Energy(kernel=kernel, device="cpu")
+    # inner = L2InnerProduct()
+    # stepper = ProjectedEuler(step_size=2e-3, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
+    # sim = GradientFlow(energy, inner, stepper, T=10000, verbose=True)
+
+    # energy.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=False))
+    # traj = sim.generate_traj(curve0)
+    # fname = save_traj(traj, base="outputs/trefoil_traj", compressed=True)
+    # #traj = load_traj("outputs/lissajous_traj_004.npz")
+    # light_traj = sample_every_kth_frame(traj, k=100, include_last=True)
+    # visualize_trajectory(light_traj, closed=False, show_vertices=True, fps=23)
 
 
     #NOTE: USE L-BFGS FROM TORCH!!!

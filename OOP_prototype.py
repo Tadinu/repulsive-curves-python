@@ -217,7 +217,7 @@ class PairwiseEdgeEnergy(Energy):
         analytical_dir_deriv = np.vdot(self.grad(curve), per_pts)
 
         for (i, h) in enumerate(h_grid):
-            numerical_dir_deriv = (self.value(Curve(pts + h * per_pts)) - self.value(curve)) / h
+            numerical_dir_deriv = (self.value(Curve(pts + h * per_pts, curve.closed)) - self.value(curve)) / h
             absolute_errors.append(np.abs(analytical_dir_deriv - numerical_dir_deriv))
         
         # Plot: log-log scale
@@ -769,7 +769,8 @@ if __name__ == "__main__":
     stepper = ProjectedEuler(step_size=2e-3, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
     sim = GradientFlow(energy, inner, stepper, T=10000, verbose=True)
 
-    #energy.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=True))
+    energy2 = PairwiseEdgeEnergy(kernel=CoulombKernel(alpha=2))
+    energy2.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=False))
     traj = sim.generate_traj(curve0)
     fname = save_traj(traj, base="outputs/trefoil_traj", compressed=True)
     #traj = load_traj("outputs/lissajous_traj_004.npz")
