@@ -136,13 +136,19 @@ class Kernel(ABC):
 @dataclass(frozen=True)
 class CoulombKernel(Kernel):
     alpha: float = 2.0
-    eps: float = 1e-12
+    eps: float = 1e-3
 
     def K(self, P: torch.Tensor) -> torch.Tensor:
         # P: (N,dim)
-        diff = P[:, None, :] - P[None, :, :]                 # (N,N,dim)
-        r = torch.linalg.norm(diff, dim=-1).clamp_min(self.eps)  # (N,N)
-        return r.pow(-self.alpha)
+        diff = P[:, None, :] - P[None, :, :]
+        r2 = (diff * diff).sum(dim=-1) + (self.eps * self.eps)
+        # r = sqrt(r2); K = r^{-alpha} = r2^{-alpha/2}
+        return r2.pow(-0.5 * self.alpha)
+
+
+        #diff = P[:, None, :] - P[None, :, :]                 # (N,N,dim)
+        #r = torch.linalg.norm(diff, dim=-1).clamp_min(self.eps)  # (N,N)
+        #return r.pow(-self.alpha)
 
 
 
@@ -411,6 +417,7 @@ class GradientFlow:
     LBFGS: bool = False      # whether to use L-BFGS (else gradient descent)
     T: int = 100
     verbose: bool = True
+    cfg: dict | None = None   # config dict for LBFGS parameters
 
     def generate_traj(self, curve0: Curve) -> np.ndarray:
         traj = np.empty((self.T + 1, curve0.N, curve0.dim), dtype=curve0.points.dtype)
@@ -433,9 +440,10 @@ class GradientFlow:
 
             optimizer = torch.optim.LBFGS(
                 [P],
-                lr=0.1,
-                max_iter=10,
-                line_search_fn="strong_wolfe",
+                lr=self.cfg["lr"],
+                max_iter=self.cfg["max_iter"],
+                history_size=self.cfg["history_size"],
+                line_search_fn=self.cfg["line_search_fn"],
             )
 
             def closure():
@@ -444,11 +452,71 @@ class GradientFlow:
                 E.backward()
                 return E
 
-            for t in range(1, self.T + 1):
-                E = optimizer.step(closure)  # runs line search / internal iters
 
-                # sync torch → numpy curve storage (keep same array object if you want)
+            # pull optional constraint/resample settings from the integrator (ProjectedEuler)
+            L0 = getattr(self.integrator, "L0", None)
+            anchor = getattr(self.integrator, "anchor", "centroid")
+            keep_endpoints = getattr(self.integrator, "keep_endpoints", True)
+            fix_endpoints = getattr(self.integrator, "fix_endpoints", False)
+
+            # if you truly want fixed endpoints on an open curve, pin them to the initial curve0 endpoints
+            if fix_endpoints and (not curve.closed):
+                end0 = curve0.points[0].copy()
+                end1 = curve0.points[-1].copy()
+
+
+            for t in range(1, self.T + 1):
+                E = optimizer.step(closure)  # LBFGS update (may call closure multiple times)
+
+                # ---- post-step: project + resample (DO NOT do this inside closure) ----
+
+                # 1) sync torch -> numpy (cpu view if device=="cpu")
                 curve.points[...] = P.detach().cpu().numpy()
+
+                # 2) optionally re-impose fixed endpoints (open curves)
+                if fix_endpoints and (not curve.closed):
+                    curve.points[0] = end0
+                    curve.points[-1] = end1
+
+                # 3) length projection about anchor (in-place)
+                if L0 is not None:
+                    L = total_length(curve.points, curve.closed)
+                    if L > 0.0:
+                        s = L0 / L
+                        if anchor == "centroid":
+                            c = curve.points.mean(axis=0, keepdims=True)
+                        elif anchor == "first":
+                            c = curve.points[0:1]
+                        elif anchor == "last":
+                            c = curve.points[-1:]
+                        else:
+                            c = curve.points.mean(axis=0, keepdims=True)
+                        curve.points[...] = c + s * (curve.points - c)
+
+                        # if fixed endpoints, scaling moved them—re-pin them
+                        if fix_endpoints and (not curve.closed):
+                            curve.points[0] = end0
+                            curve.points[-1] = end1
+
+                # 4) resample (writes a new array; copy back into existing curve.points)
+                curve.points[...] = resample_by_arclength(
+                    curve.points,
+                    N=curve.N,
+                    closed=curve.closed,
+                    keep_ends=(keep_endpoints and not curve.closed),
+                )
+
+                # 5) if fixed endpoints, re-pin again (just to be safe)
+                if fix_endpoints and (not curve.closed):
+                    curve.points[0] = end0
+                    curve.points[-1] = end1
+
+                # 6) sync numpy -> torch parameter (in-place, no autograd)
+                with torch.no_grad():
+                    if device == "cpu":
+                        P.copy_(torch.from_numpy(curve.points))  # cheap wrapper, then copy_
+                    else:
+                        P.copy_(torch.as_tensor(curve.points, device=device, dtype=P.dtype))
 
                 traj[t] = curve.points
                 if self.verbose:
@@ -666,11 +734,50 @@ if __name__ == "__main__":
     traj = np.load("freedman-he-wang-600.npz")["points"]
     curve0 = Curve(traj, closed=True)
 
-    kernel = CoulombKernel(alpha=2.0)
+    edges = curve0.edges()
+    seg = curve0.points[edges[:,1]] - curve0.points[edges[:,0]]
+    h = np.mean(np.linalg.norm(seg, axis=1))
+
+    param_sweep = [
+        # ----- Very stable / barrier is gentle -----
+        dict(name="S01", alpha=1.0, eps_factor=0.05, lr=0.2, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S02", alpha=1.0, eps_factor=0.03, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S03", alpha=1.5, eps_factor=0.05, lr=0.2, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S04", alpha=1.5, eps_factor=0.03, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S05", alpha=1.0, eps_factor=0.02, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S06", alpha=1.5, eps_factor=0.02, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+
+        # ----- Balanced: stronger barrier, still usually stable -----
+        dict(name="S07", alpha=1.5, eps_factor=0.02, lr=0.5, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S08", alpha=2.0, eps_factor=0.03, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S09", alpha=2.0, eps_factor=0.02, lr=0.3, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S10", alpha=2.0, eps_factor=0.02, lr=0.5, max_iter=1, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S11", alpha=1.5, eps_factor=0.015, lr=0.3, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+        dict(name="S12", alpha=2.0, eps_factor=0.015, lr=0.3, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+
+        # ----- Faster per outer-step (riskier): allow a few inner iters -----
+        # Use these only if max_iter=1 configs are stable but too slow.
+        dict(name="S13", alpha=1.5, eps_factor=0.02, lr=0.3, max_iter=3, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S14", alpha=2.0, eps_factor=0.02, lr=0.3, max_iter=3, history_size=10, line_search_fn="strong_wolfe"),
+        dict(name="S15", alpha=2.0, eps_factor=0.015, lr=0.2, max_iter=5, history_size=10, line_search_fn="strong_wolfe"),
+
+        # ----- Stiff barrier (more “no crossing”, but can get jumpy) -----
+        dict(name="S16", alpha=2.0, eps_factor=0.01, lr=0.2, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+        dict(name="S17", alpha=2.0, eps_factor=0.01, lr=0.3, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+        dict(name="S18", alpha=2.5, eps_factor=0.015, lr=0.2, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+        dict(name="S19", alpha=2.5, eps_factor=0.01, lr=0.2, max_iter=1, history_size=20, line_search_fn="strong_wolfe"),
+
+        # ----- No line search (only if you *must*): lr must be tiny -----
+        dict(name="S20", alpha=1.5, eps_factor=0.02, lr=1e-3, max_iter=1, history_size=10, line_search_fn=None),
+    ]
+
+
+    cfg = param_sweep[3] # choose one configuration here
+    kernel = CoulombKernel(alpha=cfg["alpha"], eps = cfg["eps_factor"] * h)
     energy = Energy(kernel=kernel, device="cpu")
     inner = L2InnerProduct()
     stepper = ProjectedEuler(step_size=5e-6, L0=total_length(curve0.points, curve0.closed), anchor="centroid", fix_endpoints=False)
-    sim = GradientFlow(energy, inner, stepper, LBFGS=True, T=200, verbose=True)
+    sim = GradientFlow(energy, inner, stepper, LBFGS=True, T=200, verbose=True, cfg=cfg)
 
     #energy.grad_check(curve0, perturbation=Curve(np.random.randn(*curve0.points.shape)*1e-6, closed=True))
     traj = sim.generate_traj(curve0)
