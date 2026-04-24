@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite both this software and the Repulsive Curves paper."
+title: "Repulsive Curves Python"
+version: "0.1.0"
+date-released: "2026-04-24"
+authors:
+  - family-names: "Muzzarelli"
+    given-names: "Renzo"
+license: "MIT"
+repository-code: "https://github.com/rmuzzar/repulsive-curves-python"
+keywords:
+  - "repulsive curves"
+  - "tangent-point energy"
+  - "projected gradient descent"
+  - "Sobolev gradients"
+  - "polygonal curves"
+  - "Sobolev preconditioner"
+references:
+  - type: article
+    title: "Repulsive Curves"
+    authors:
+      - family-names: "Yu"
+        given-names: "Christopher"
+      - family-names: "Schumacher"
+        given-names: "Henrik"
+      - family-names: "Crane"
+        given-names: "Keenan"
+    year: 2021
+    journal: "ACM Transactions on Graphics"
+    volume: 40
+    issue: 2
+    doi: "10.1145/3439429"
