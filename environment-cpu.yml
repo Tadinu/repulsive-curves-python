@@ -1,5 +1,0 @@
-name: repulsive-curves
-channels:
-  - conda-forge
-dependencies:
-  - pytorch-cpu

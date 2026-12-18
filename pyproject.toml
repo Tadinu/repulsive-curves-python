@@ -7,32 +7,42 @@ name = "repulsive-curves"
 version = "0.1.0"
 description = "Projected gradient descent for repulsive polygonal curve energies."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 authors = [
-  { name = "Renzo Muzzarelli" }
+    { name = "Renzo Muzzarelli" }
 ]
 
 classifiers = [
-  "Development Status :: 3 - Alpha",
-  "Intended Audience :: Science/Research",
-  "Intended Audience :: Education",
-  "Operating System :: OS Independent",
-  "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
-  "Topic :: Scientific/Engineering",
-  "Topic :: Scientific/Engineering :: Mathematics",
-  "Topic :: Scientific/Engineering :: Visualization",
-  "Topic :: Multimedia :: Graphics",
-  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Education",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Visualization",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+
+dependencies = [
+    "numpy",
+    "scipy",
+    "matplotlib",
+    # For safety, these are commented out to avoid auto updating client's env current torch versions, (eg. accidental install without --no-deps)
+    # Pls install manually!
+    #"torch",
+    #"torchvision",
+    #"mujoco",
 ]
 
 [project.scripts]
 repcurve-flow = "repulsive_curves.run_gradient_flow:main"
+repcurve-mujoco = "repulsive_curves.mujoco.demo:main"
 repcurve-view = "repulsive_curves.curve_evolution_visualization:main"
 repcurve-plot-energy = "repulsive_curves.plot_energy_histories:main"
+
 
 [tool.setuptools.packages.find]
 where = ["src"]

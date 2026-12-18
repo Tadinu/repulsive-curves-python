@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import queue
+import struct
+import time
+import zlib
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
+import repulsive_curves
 
 
 def _np_scalar_to_python(value: Any) -> Any:
@@ -35,7 +39,6 @@ KNOWN_METADATA_KEYS = [
     "max_backtracks",
     "max_newton_iters",
 ]
-
 
 
 def load_visualization_npz(path: str | Path) -> dict[str, Any]:
@@ -69,7 +72,6 @@ def load_visualization_npz(path: str | Path) -> dict[str, Any]:
     return payload
 
 
-
 def _edge_lengths(points: np.ndarray, closed: bool) -> np.ndarray:
     if closed:
         diff = np.roll(points, -1, axis=0) - points
@@ -79,561 +81,318 @@ def _edge_lengths(points: np.ndarray, closed: bool) -> np.ndarray:
 
 
 # -----------------------------
-# Runtime viewer (PyVista + Qt)
+# Runtime viewer (MuJoCo)
 # -----------------------------
+try:
+    import mujoco as mj
+    import mujoco.viewer
+except Exception as exc:
+    raise SystemExit(
+        "This viewer requires MuJoCo.\n"
+        "Install it with:  uv pip install mujoco\n"
+        f"Import error: {exc}"
+    )
+
+PLAY_FPS = 23.0
+EXPORT_SIZE = (1600, 960)  # width, height
+CURVE_RGBA = np.array([0x30, 0x57, 0xD5, 255], dtype=np.float32) / 255
+ARROW_RGBA = np.array([0xC6, 0x3A, 0x2D, 255], dtype=np.float32) / 255
+
+# GLFW key codes
+KEY_SPACE, KEY_ENTER, KEY_RIGHT, KEY_LEFT = 32, 257, 262, 263
+KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_HOME, KEY_END = 266, 267, 268, 269
+
+
+def write_png(path: Path, rgb: np.ndarray) -> None:
+    """Minimal PNG writer, so that export needs no imaging library."""
+    h, w, _ = rgb.shape
+    raw = b"".join(b"\x00" + rgb[y].tobytes() for y in range(h))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 6))
+        + chunk(b"IEND", b"")
+    )
+
+
+class CurveEvolution:
+    """Holds the run data and the UI state, and draws them into any MuJoCo scene."""
+
+    def __init__(self, npz_path: Path, arrow_multiplier: float = 1.0) -> None:
+        self.npz_path = npz_path
+        self.payload = load_visualization_npz(npz_path)
+        self.traj = self.payload["traj"]
+        self.grads = self.payload["grads"]
+        self.closed = self.payload["closed"]
+        self.n_frames, self.n_vertices, _ = self.traj.shape
+
+        first = self.traj[0]
+        diag = float(np.linalg.norm(np.ptp(first, axis=0))) or 1.0
+        lengths = _edge_lengths(first, self.closed)
+        median_edge = float(np.median(lengths)) if lengths.size else 1.0
+
+        # Tube radius heuristic: visible but not overly chunky.
+        self.tube_radius = min(max(0.18 * median_edge, 0.004 * diag), 0.02 * diag)
+        self.arrow_radius = max(0.18 * self.tube_radius, 0.0012 * diag)
+
+        step = 1 if self.n_vertices <= 1200 else 2
+        self.arrow_indices = np.arange(0, self.n_vertices, step)
+        if not self.closed and self.arrow_indices[-1] != self.n_vertices - 1:
+            self.arrow_indices = np.append(self.arrow_indices, self.n_vertices - 1)
+
+        # Framing covers every frame, so the curve never leaves the view.
+        low, high = self.traj.min(axis=(0, 1)), self.traj.max(axis=(0, 1))
+        self.center = 0.5 * (low + high)
+        self.extent = 0.5 * float(np.linalg.norm(high - low)) or 1.0
+
+        # name -> (min, max, initial). Each becomes a slider in the "Control" panel.
+        self.controls = {
+            "frame": (0, max(self.n_frames - 1, 1), 0),
+            "play": (0, 1, 0),
+            "show_arrows": (0, 1, 1),
+            "arrow_multiplier": (0.01, max(5.0, arrow_multiplier), arrow_multiplier),
+            "tube_thickness": (0.01, 5.0, 1.0),
+            "fancy_lighting": (0, 1, 1),
+        }
+        self.values = {name: float(c[2]) for name, c in self.controls.items()}
+
+    # ---- state ----
+    @property
+    def frame(self) -> int:
+        return int(np.clip(round(self.values["frame"]), 0, self.n_frames - 1))
+
+    def set(self, name: str, value: float) -> None:
+        low, high, _ = self.controls[name]
+        self.values[name] = float(np.clip(value, low, high))
+
+    # ---- MuJoCo ----
+    def build_model(self) -> mj.MjModel:
+        """
+        The model holds no curve geometry. Its dummy actuators exist only to
+        give the viewer native sliders; physics is never stepped.
+        """
+        joints = "".join(
+            f'<body name="b_{n}"><joint name="j_{n}" type="slide"/>'
+            f'<inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/></body>'
+            for n in self.controls
+        )
+        motors = "".join(
+            f'<motor name="{n}" joint="j_{n}" ctrllimited="true" ctrlrange="{lo} {hi}"/>'
+            for n, (lo, hi, _) in self.controls.items()
+        )
+        c = " ".join(map(str, self.center))
+        return mj.MjModel.from_xml_string(f"""
+        <mujoco>
+          <statistic center="{c}" extent="{self.extent}"/>
+          <visual>
+            <headlight ambient="0.25 0.25 0.25" diffuse="0.6 0.6 0.6" specular="0.3 0.3 0.3"/>
+            <global offwidth="{EXPORT_SIZE[0]}" offheight="{EXPORT_SIZE[1]}"/>
+            <quality offsamples="8"/>
+          </visual>
+          <asset>
+            <texture type="skybox" builtin="flat" rgb1="1 1 1" rgb2="1 1 1" width="64" height="64"/>
+          </asset>
+          <worldbody>{joints}</worldbody>
+          <actuator>{motors}</actuator>
+        </mujoco>""")
+
+    def set_camera(self, cam: mj.MjvCamera) -> None:
+        """Top view of the x-y plane."""
+        cam.type = mj.mjtCamera.mjCAMERA_FREE
+        cam.lookat[:] = self.center
+        cam.distance = 2.6 * self.extent
+        cam.azimuth, cam.elevation = 90.0, -90.0
+
+    def draw(self, scene: mj.MjvScene, first_geom: int = 0) -> None:
+        """Write the current frame's tube and arrows into scene.geoms[first_geom:]."""
+        points = self.traj[self.frame]
+        fancy = self.values["fancy_lighting"] >= 0.5
+        n = first_geom
+
+        def add(kind, radius, start, end, rgba):
+            nonlocal n
+            if n >= scene.maxgeom or np.linalg.norm(end - start) <= 1e-14:
+                return
+            geom = scene.geoms[n]
+            mj.mjv_initGeom(geom, kind, np.zeros(3), np.zeros(3), np.eye(3).ravel(), rgba)
+            mj.mjv_connector(geom, kind, radius, start, end)
+            geom.category = mj.mjtCatBit.mjCAT_DECOR
+            geom.specular = 0.3 if fancy else 0.0
+            geom.shininess = 0.5 if fancy else 0.0
+            geom.emission = 0.0 if fancy else 0.6
+            n += 1
+
+        radius = self.tube_radius * self.values["tube_thickness"]
+        ends = np.roll(points, -1, axis=0) if self.closed else points[1:]
+        for start, end in zip(points, ends):
+            add(mj.mjtGeom.mjGEOM_CAPSULE, radius, start, end, CURVE_RGBA)
+
+        if self.values["show_arrows"] >= 0.5:
+            vectors = self.values["arrow_multiplier"] * self.grads[self.frame]
+            for i in self.arrow_indices:
+                add(mj.mjtGeom.mjGEOM_ARROW, self.arrow_radius,
+                    points[i], points[i] + vectors[i], ARROW_RGBA)
+        scene.ngeom = n
+
+    # ---- overlay ----
+    def info_text(self) -> tuple[str, str]:
+        rows = [
+            ("iterate", f"{self.frame} / {self.n_frames - 1}"),
+            ("state", "playing" if self.values["play"] >= 0.5 else "stopped"),
+            ("file", self.npz_path.name),
+            ("vertices/frame", self.n_vertices),
+            ("curve", "closed" if self.closed else "open"),
+            ("tube radius", f"{self.tube_radius * self.values['tube_thickness']:.4g}"),
+            ("arrow multiplier", f"{self.values['arrow_multiplier']:.3g}"),
+            ("arrow count", len(self.arrow_indices)),
+        ]
+        rows += [(k, self.payload[k]) for k in KNOWN_METADATA_KEYS if k in self.payload]
+        return "\n".join(str(k) for k, _ in rows), "\n".join(str(v) for _, v in rows)
+
+    # ---- export ----
+    def export(self, out_dir: Path, cam: mj.MjvCamera, progress=None) -> None:
+        """Render every frame to PNG with the given camera."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        model = self.build_model()
+        data = mj.MjData(model)
+        mj.mj_forward(model, data)
+        width, height = EXPORT_SIZE
+        digits = len(str(self.n_frames - 1))
+        saved = self.values["frame"]
+        try:
+            with mj.Renderer(model, height, width) as renderer:
+                for k in range(self.n_frames):
+                    self.values["frame"] = k
+                    renderer.update_scene(data, camera=cam)
+                    self.draw(renderer.scene, first_geom=renderer.scene.ngeom)
+                    write_png(out_dir / f"{self.npz_path.stem}_{k:0{digits}d}.png", renderer.render())
+                    if progress:
+                        progress(k + 1, self.n_frames)
+        finally:
+            self.values["frame"] = saved
+
+    # ---- interactive loop ----
+    def run(self) -> None:
+        model = self.build_model()
+        data = mj.MjData(model)
+        ids = {name: model.actuator(name).id for name in self.controls}
+        for name, i in ids.items():
+            data.ctrl[i] = self.values[name]
+        mj.mj_forward(model, data)
+
+        keys: queue.SimpleQueue[int] = queue.SimpleQueue()  # callback runs on the viewer thread
+        export_dir = self.npz_path.parent / f"{self.npz_path.stem}__export_frames"
+        status = ""
+
+        def handle_key(key: int) -> bool:
+            """Apply one key press. Returns True if an export was requested."""
+            page = max(1, self.n_frames // 50)
+            jumps = {KEY_LEFT: -1, KEY_RIGHT: 1, KEY_PAGE_UP: -page, KEY_PAGE_DOWN: page,
+                     KEY_HOME: -self.n_frames, KEY_END: self.n_frames}
+            if key == KEY_SPACE:
+                playing = self.values["play"] >= 0.5
+                if not playing and self.frame >= self.n_frames - 1:
+                    self.set("frame", 0)
+                self.set("play", 0 if playing else 1)
+            elif key in jumps:
+                self.set("play", 0)
+                self.set("frame", self.frame + jumps[key])
+            return key == KEY_ENTER
+
+        with mj.viewer.launch_passive(model, data, key_callback=keys.put, show_left_ui=False) as viewer:
+            with viewer.lock():
+                self.set_camera(viewer.cam)
+            next_step = time.perf_counter()
+
+            while viewer.is_running():
+                export_requested = False
+                with viewer.lock():
+                    # sliders moved by the user
+                    for name, i in ids.items():
+                        if data.ctrl[i] != self.values[name]:
+                            self.set(name, data.ctrl[i])
+                    while not keys.empty():
+                        export_requested |= handle_key(keys.get())
+
+                    now = time.perf_counter()
+                    if self.values["play"] < 0.5:
+                        next_step = now + 1.0 / PLAY_FPS
+                    elif now >= next_step:
+                        next_step = max(next_step + 1.0 / PLAY_FPS, now)
+                        if self.frame >= self.n_frames - 1:
+                            self.set("play", 0)
+                        else:
+                            self.set("frame", self.frame + 1)
+
+                    self.set("frame", self.frame)  # snap the slider to whole iterates
+                    for name, i in ids.items():
+                        data.ctrl[i] = self.values[name]
+                    self.draw(viewer.user_scn)
+                    cam = mj.MjvCamera()
+                    cam.type = mj.mjtCamera.mjCAMERA_FREE
+                    cam.lookat[:] = viewer.cam.lookat
+                    cam.distance = viewer.cam.distance
+                    cam.azimuth, cam.elevation = viewer.cam.azimuth, viewer.cam.elevation
+
+                labels, values = self.info_text()
+                help_keys = "Space\nLeft/Right\nPgUp/PgDn\nHome/End\nEnter\nsliders"
+                help_text = ("play / stop\nprevious / next\njump back / forward\nfirst / last\n"
+                             "export PNG frames\nright panel > Control")
+                texts = [
+                    (mj.mjtFontScale.mjFONTSCALE_150, mj.mjtGridPos.mjGRID_TOPLEFT, labels, values),
+                    (mj.mjtFontScale.mjFONTSCALE_150, mj.mjtGridPos.mjGRID_BOTTOMLEFT,
+                     help_keys + ("\n" + status if status else ""), help_text),
+                ]
+                viewer.set_texts(texts)
+                viewer.sync()
+
+                if export_requested:
+                    self.set("play", 0)
+
+                    def progress(k, total):
+                        if k == total or k % 10 == 0:
+                            viewer.set_texts((None, mj.mjtGridPos.mjGRID_TOP,
+                                              f"Exporting {k} / {total}", ""))
+                            viewer.sync()
+
+                    try:
+                        self.export(export_dir, cam, progress)
+                        status = f"saved to {export_dir.name}"
+                    except Exception as exc:  # keep the viewer open
+                        status = "export failed (see terminal)"
+                        print(f"Export failed: {exc}")
+                    else:
+                        print(f"Saved {self.n_frames} PNG frames to {export_dir}")
+
+                time.sleep(1.0 / 120.0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Interactive PyVista viewer for curve evolution saved in an .npz file."
+        description="Interactive MuJoCo viewer for curve evolution saved in an .npz file."
     )
-    parser.add_argument("npz_path", help="Saved run .npz file.")
+    npz_file = str(Path(
+        repulsive_curves.__file__).resolve().parent.parent.parent / "outputs" / "test_open_curve_tpe_H1.npz")
+    parser.add_argument("npz_path", nargs="?", default=npz_file, help="Saved run .npz file.")
+    parser.add_argument("--frame", type=int, default=0, help="Iterate to start at.")
+    parser.add_argument("--arrow-multiplier", type=float, default=1.0, help="Initial gradient arrow scale.")
+    parser.add_argument("--export", metavar="DIR", help="Render all frames to PNG in DIR without a window.")
     args = parser.parse_args()
 
-    npz_path = Path(args.npz_path).expanduser().resolve()
-    payload = load_visualization_npz(npz_path)
+    app = CurveEvolution(Path(args.npz_path).expanduser().resolve(), max(0.01, args.arrow_multiplier))
+    app.set("frame", args.frame)
 
-    try:
-        import pyvista as pv
-        from pyvistaqt import QtInteractor
-        from PySide6 import QtCore, QtGui, QtWidgets
-    except Exception as exc:
-        raise SystemExit(
-            "This viewer requires pyvista, pyvistaqt, and PySide6.\n"
-            "Install them with something like:\n"
-            "    pip install pyvista pyvistaqt PySide6\n"
-            f"Import error: {exc}"
-        )
-
-    traj = payload["traj"]
-    grads = payload["grads"]
-    closed = payload["closed"]
-
-    n_frames, n_vertices, _ = traj.shape
-    first_points = traj[0]
-    bbox_min = first_points.min(axis=0)
-    bbox_max = first_points.max(axis=0)
-    diag = float(np.linalg.norm(bbox_max - bbox_min))
-    if diag <= 0.0:
-        diag = 1.0
-
-    edge_lengths0 = _edge_lengths(first_points, closed)
-    median_edge = float(np.median(edge_lengths0)) if edge_lengths0.size else 1.0
-
-    # Tube radius heuristic: visible but not overly chunky.
-    tube_radius = min(max(0.18 * median_edge, 0.004 * diag), 0.02 * diag)
-
-    # Arrow sampling:
-    # use all vertices (or every 2nd if extremely dense).
-    # Displayed arrow vectors are exactly arrow_multiplier * grads
-    # (restricted to the sampled vertices). Arrow thickness and tip size
-    # are fixed visualization parameters and do not change with arrow_multiplier.
-    if n_vertices <= 1200:
-        arrow_step = 1
+    if args.export:
+        cam = mj.MjvCamera()
+        app.set_camera(cam)
+        app.export(Path(args.export), cam)
+        print(f"Saved {app.n_frames} PNG frames to {args.export}")
     else:
-        arrow_step = 2
-
-    arrow_indices = np.arange(0, n_vertices, arrow_step, dtype=np.int64)
-    if not closed and arrow_indices[-1] != n_vertices - 1:
-        arrow_indices = np.unique(np.append(arrow_indices, n_vertices - 1))
-
-    # Fixed arrow appearance parameters in world coordinates.
-    arrow_shaft_radius = max(0.18 * tube_radius, 0.0012 * diag)
-    arrow_tip_radius = 2.75 * arrow_shaft_radius
-    arrow_tip_length = max(4.5 * arrow_shaft_radius, 0.08 * median_edge)
-
-    def scalar_value(key: str, default: Any = "—") -> Any:
-        return payload.get(key, default)
-
-    def build_polyline(points: np.ndarray) -> "pv.PolyData":
-        points = np.asarray(points, dtype=np.float64)
-        if closed:
-            pts = np.vstack([points, points[0]])
-            n_line = pts.shape[0]
-        else:
-            pts = points
-            n_line = pts.shape[0]
-
-        poly = pv.PolyData()
-        poly.points = pts
-        poly.lines = np.hstack(([n_line], np.arange(n_line, dtype=np.int64)))
-        return poly
-
-    def build_curve_tube(points: np.ndarray, radius: float) -> "pv.PolyData":
-        return build_polyline(points).tube(radius=radius, n_sides=18, capping=not closed)
-
-    def build_arrow_mesh(
-        points: np.ndarray,
-        grad_vectors: np.ndarray,
-        arrow_multiplier: float,
-    ) -> "pv.PolyData":
-        pts = np.asarray(points[arrow_indices], dtype=np.float64)
-        vecs = np.asarray(grad_vectors[arrow_indices], dtype=np.float64)
-
-        disp = float(arrow_multiplier) * vecs
-        disp_norms = np.linalg.norm(disp, axis=1)
-        mask = disp_norms > 1e-14
-        if not np.any(mask):
-            return pv.PolyData()
-
-        pts = pts[mask]
-        disp = disp[mask]
-        disp_norms = disp_norms[mask]
-
-        pieces: list[pv.PolyData] = []
-
-        for p, d, length in zip(pts, disp, disp_norms):
-            direction = d / length
-            local_tip_length = min(arrow_tip_length, 0.8 * length)
-            shaft_end = p + d - local_tip_length * direction
-
-            if length > local_tip_length + 1e-14:
-                shaft = pv.Line(p, shaft_end).tube(radius=arrow_shaft_radius, n_sides=16, capping=True)
-                pieces.append(shaft)
-
-            cone_center = p + d - 0.5 * local_tip_length * direction
-            tip = pv.Cone(
-                center=cone_center,
-                direction=direction,
-                height=local_tip_length,
-                radius=arrow_tip_radius,
-                resolution=20,
-                capping=True,
-            )
-            pieces.append(tip)
-
-        if not pieces:
-            return pv.PolyData()
-
-        merged = pieces[0]
-        for piece in pieces[1:]:
-            merged = merged.merge(piece, merge_points=False)
-        return merged
-
-    class CurveEvolutionWindow(QtWidgets.QMainWindow):
-        def __init__(self) -> None:
-            super().__init__()
-            self.setWindowTitle(f"Curve Evolution Viewer — {npz_path.name}")
-            self.resize(1600, 950)
-
-            self._frame = 0
-            self._initialized_camera = False
-            self._play_interval_ms = int(round(1000.0 / 23.0))
-            self._arrow_multiplier = 1.0
-            self._tube_radius_scale = 1.0
-            self._tube_radius = tube_radius
-
-            self.curve_mesh = build_curve_tube(traj[0], self._tube_radius)
-            self.arrow_mesh = build_arrow_mesh(traj[0], grads[0], self._arrow_multiplier)
-
-            central = QtWidgets.QWidget()
-            self.setCentralWidget(central)
-            layout = QtWidgets.QHBoxLayout(central)
-            layout.setContentsMargins(8, 8, 8, 8)
-            layout.setSpacing(8)
-
-            splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-            layout.addWidget(splitter)
-
-            # Left: VTK viewport
-            viewport_container = QtWidgets.QWidget()
-            viewport_layout = QtWidgets.QVBoxLayout(viewport_container)
-            viewport_layout.setContentsMargins(0, 0, 0, 0)
-            viewport_layout.setSpacing(0)
-            splitter.addWidget(viewport_container)
-
-            self.plotter = QtInteractor(viewport_container)
-            viewport_layout.addWidget(self.plotter.interactor)
-            self.plotter.set_background("white")
-            self.plotter.enable_anti_aliasing("ssaa")
-            self.plotter.camera.SetParallelProjection(False)
-
-            self.curve_actor = self.plotter.add_mesh(
-                self.curve_mesh,
-                color="#3057D5",
-                smooth_shading=True,
-                specular=0.25,
-                specular_power=18.0,
-                ambient=0.12,
-                diffuse=0.9,
-                show_scalar_bar=False,
-                reset_camera=True,
-            )
-            self.arrow_actor = self.plotter.add_mesh(
-                self.arrow_mesh,
-                color="#C63A2D",
-                smooth_shading=True,
-                ambient=0.15,
-                diffuse=0.95,
-                specular=0.10,
-                specular_power=10.0,
-                show_scalar_bar=False,
-                reset_camera=False,
-            )
-            self.plotter.reset_camera()
-            self._initialized_camera = True
-
-            # Right: controls / metadata
-            side_panel = QtWidgets.QWidget()
-            side_layout = QtWidgets.QVBoxLayout(side_panel)
-            side_layout.setContentsMargins(6, 6, 6, 6)
-            side_layout.setSpacing(8)
-            splitter.addWidget(side_panel)
-            splitter.setStretchFactor(0, 5)
-            splitter.setStretchFactor(1, 2)
-
-            header = QtWidgets.QLabel("Curve evolution controls")
-            header_font = header.font()
-            header_font.setBold(True)
-            header_font.setPointSize(header_font.pointSize() + 1)
-            header.setFont(header_font)
-            side_layout.addWidget(header)
-
-            self.iter_label = QtWidgets.QLabel()
-            side_layout.addWidget(self.iter_label)
-
-            self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-            self.slider.setMinimum(0)
-            self.slider.setMaximum(n_frames - 1)
-            self.slider.setSingleStep(1)
-            self.slider.setPageStep(max(1, n_frames // 50))
-            self.slider.valueChanged.connect(self._set_frame)
-            side_layout.addWidget(self.slider)
-
-            frame_row = QtWidgets.QHBoxLayout()
-            side_layout.addLayout(frame_row)
-            frame_row.addWidget(QtWidgets.QLabel("Frame:"))
-
-            self.frame_edit = QtWidgets.QLineEdit("0")
-            self.frame_edit.setValidator(QtGui.QIntValidator(0, n_frames - 1, self))
-            self.frame_edit.setMaximumWidth(90)
-            self.frame_edit.returnPressed.connect(self._jump_to_frame_from_text)
-            frame_row.addWidget(self.frame_edit)
-
-            jump_button = QtWidgets.QPushButton("Go")
-            jump_button.clicked.connect(self._jump_to_frame_from_text)
-            frame_row.addWidget(jump_button)
-            frame_row.addStretch(1)
-
-            arrow_scale_row = QtWidgets.QHBoxLayout()
-            side_layout.addLayout(arrow_scale_row)
-            arrow_scale_row.addWidget(QtWidgets.QLabel("Arrow multiplier:"))
-
-            self.arrow_scale_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-            self.arrow_scale_slider.setMinimum(1)
-            self.arrow_scale_slider.setMaximum(500)
-            self.arrow_scale_slider.setSingleStep(1)
-            self.arrow_scale_slider.setPageStep(10)
-            self.arrow_scale_slider.setValue(100)
-            self.arrow_scale_slider.valueChanged.connect(self._arrow_scale_slider_changed)
-            arrow_scale_row.addWidget(self.arrow_scale_slider, stretch=1)
-
-            self.arrow_scale_edit = QtWidgets.QLineEdit("1.00")
-            self.arrow_scale_edit.setValidator(QtGui.QDoubleValidator(0.01, 1.0e6, 4, self))
-            self.arrow_scale_edit.setMaximumWidth(90)
-            self.arrow_scale_edit.returnPressed.connect(self._arrow_scale_text_changed)
-            arrow_scale_row.addWidget(self.arrow_scale_edit)
-
-            tube_radius_row = QtWidgets.QHBoxLayout()
-            side_layout.addLayout(tube_radius_row)
-            tube_radius_row.addWidget(QtWidgets.QLabel("Tube thickness:"))
-
-            self.tube_radius_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-            self.tube_radius_slider.setMinimum(1)
-            self.tube_radius_slider.setMaximum(500)
-            self.tube_radius_slider.setSingleStep(1)
-            self.tube_radius_slider.setPageStep(10)
-            self.tube_radius_slider.setValue(100)
-            self.tube_radius_slider.valueChanged.connect(self._tube_radius_slider_changed)
-            tube_radius_row.addWidget(self.tube_radius_slider, stretch=1)
-
-            nav_row = QtWidgets.QHBoxLayout()
-            side_layout.addLayout(nav_row)
-
-            self.prev_button = QtWidgets.QPushButton("◀ Prev")
-            self.prev_button.clicked.connect(self._prev_frame)
-            nav_row.addWidget(self.prev_button)
-
-            self.play_button = QtWidgets.QPushButton("Play")
-            self.play_button.setCheckable(True)
-            self.play_button.toggled.connect(self._toggle_play)
-            nav_row.addWidget(self.play_button)
-
-            self.next_button = QtWidgets.QPushButton("Next ▶")
-            self.next_button.clicked.connect(self._next_frame)
-            nav_row.addWidget(self.next_button)
-
-            self.export_button = QtWidgets.QPushButton("Export animation")
-            self.export_button.clicked.connect(self._export_animation_frames)
-            side_layout.addWidget(self.export_button)
-
-            options_group = QtWidgets.QGroupBox("Visualization options")
-            options_layout = QtWidgets.QVBoxLayout(options_group)
-            options_layout.setContentsMargins(8, 8, 8, 8)
-            side_layout.addWidget(options_group)
-
-            self.show_arrows_checkbox = QtWidgets.QCheckBox("Show gradient arrows")
-            self.show_arrows_checkbox.setChecked(True)
-            self.show_arrows_checkbox.toggled.connect(self._update_actor_visibility)
-            options_layout.addWidget(self.show_arrows_checkbox)
-
-            self.fancy_lighting_checkbox = QtWidgets.QCheckBox("Fancy lighting")
-            self.fancy_lighting_checkbox.setChecked(True)
-            self.fancy_lighting_checkbox.toggled.connect(self._apply_lighting_style)
-            options_layout.addWidget(self.fancy_lighting_checkbox)
-
-            info_group = QtWidgets.QGroupBox("Run information")
-            info_layout = QtWidgets.QVBoxLayout(info_group)
-            info_layout.setContentsMargins(8, 8, 8, 8)
-            side_layout.addWidget(info_group, stretch=1)
-
-            self.info_text = QtWidgets.QPlainTextEdit()
-            self.info_text.setReadOnly(True)
-            self.info_text.setMinimumWidth(300)
-            self.info_text.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
-            font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
-            font.setPointSize(max(8, font.pointSize() - 1))
-            self.info_text.setFont(font)
-            info_layout.addWidget(self.info_text)
-
-            self.statusBar().showMessage(
-                "Mouse controls are enabled in the PyVista viewport: orbit, zoom, pan, etc."
-            )
-
-            self.timer = QtCore.QTimer(self)
-            self.timer.setInterval(self._play_interval_ms)
-            self.timer.timeout.connect(self._play_step)
-
-            self._apply_lighting_style()
-            self._set_frame(0)
-
-        def _format_info_text(self) -> str:
-            lines = [
-                f"file: {npz_path.name}",
-                f"frames: {n_frames}",
-                f"vertices/frame: {n_vertices}",
-                f"curve: {'closed' if closed else 'open'}",
-                f"base tube radius: {tube_radius:.6g}",
-                f"current tube radius: {self._tube_radius:.6g}",
-                f"tube radius scale: {self._tube_radius_scale:.6g}",
-                f"arrow count: {len(arrow_indices)}",
-                f"arrow multiplier: {self._arrow_multiplier:.6g}",
-                f"arrow shaft radius: {arrow_shaft_radius:.6g}",
-                f"arrow tip radius: {arrow_tip_radius:.6g}",
-                f"arrow nominal tip length: {arrow_tip_length:.6g}",
-                "",
-                "saved metadata:",
-            ]
-            for key in KNOWN_METADATA_KEYS:
-                if key in payload:
-                    lines.append(f"  {key}: {scalar_value(key)}")
-            return "\n".join(lines)
-
-        def _refresh_curve_mesh(self) -> None:
-            self.curve_mesh.copy_from(build_curve_tube(traj[self._frame], self._tube_radius))
-            self._update_info_text()
-            self.plotter.render()
-
-        def _refresh_arrow_mesh(self) -> None:
-            self.arrow_mesh.copy_from(
-                build_arrow_mesh(traj[self._frame], grads[self._frame], self._arrow_multiplier)
-            )
-            self._update_info_text()
-            self._update_actor_visibility()
-            self.plotter.render()
-
-        def _update_info_text(self) -> None:
-            self.info_text.setPlainText(self._format_info_text())
-
-        def _set_arrow_multiplier(self, value: float) -> None:
-            value = max(0.01, float(value))
-            self._arrow_multiplier = value
-
-            slider_value = int(round(100.0 * min(value, 5.0)))
-            slider_value = max(
-                self.arrow_scale_slider.minimum(),
-                min(slider_value, self.arrow_scale_slider.maximum()),
-            )
-
-            self.arrow_scale_slider.blockSignals(True)
-            self.arrow_scale_slider.setValue(slider_value)
-            self.arrow_scale_slider.blockSignals(False)
-
-            self.arrow_scale_edit.blockSignals(True)
-            self.arrow_scale_edit.setText(f"{value:.2f}")
-            self.arrow_scale_edit.blockSignals(False)
-
-            self._refresh_arrow_mesh()
-
-        def _arrow_scale_slider_changed(self, slider_value: int) -> None:
-            self._set_arrow_multiplier(slider_value / 100.0)
-
-        def _arrow_scale_text_changed(self) -> None:
-            text = self.arrow_scale_edit.text().strip()
-            if text == "":
-                self.arrow_scale_edit.setText(f"{self._arrow_multiplier:.2f}")
-                return
-            try:
-                value = float(text)
-            except ValueError:
-                self.arrow_scale_edit.setText(f"{self._arrow_multiplier:.2f}")
-                return
-            self._set_arrow_multiplier(value)
-
-        def _set_tube_radius_scale(self, value: float) -> None:
-            value = max(0.01, float(value))
-            self._tube_radius_scale = value
-            self._tube_radius = tube_radius * value
-
-            slider_value = int(round(100.0 * min(value, 5.0)))
-            slider_value = max(
-                self.tube_radius_slider.minimum(),
-                min(slider_value, self.tube_radius_slider.maximum()),
-            )
-
-            self.tube_radius_slider.blockSignals(True)
-            self.tube_radius_slider.setValue(slider_value)
-            self.tube_radius_slider.blockSignals(False)
-
-            self._refresh_curve_mesh()
-
-        def _tube_radius_slider_changed(self, slider_value: int) -> None:
-            self._set_tube_radius_scale(slider_value / 100.0)
-
-        def _set_frame(self, frame_index: int) -> None:
-            frame_index = int(np.clip(frame_index, 0, n_frames - 1))
-            self._frame = frame_index
-
-            self.curve_mesh.copy_from(build_curve_tube(traj[frame_index], self._tube_radius))
-            self.arrow_mesh.copy_from(build_arrow_mesh(traj[frame_index], grads[frame_index], self._arrow_multiplier))
-
-            self.slider.blockSignals(True)
-            self.slider.setValue(frame_index)
-            self.slider.blockSignals(False)
-
-            self.frame_edit.blockSignals(True)
-            self.frame_edit.setText(str(frame_index))
-            self.frame_edit.blockSignals(False)
-
-            self.iter_label.setText(f"Current iterate: {frame_index} / {n_frames - 1}")
-            self._update_info_text()
-            self._update_actor_visibility()
-            self.plotter.render()
-
-        def _jump_to_frame_from_text(self) -> None:
-            text = self.frame_edit.text().strip()
-            if text == "":
-                self.frame_edit.setText(str(self._frame))
-                return
-            self._set_frame(int(text))
-
-        def _prev_frame(self) -> None:
-            self.play_button.setChecked(False)
-            self._set_frame(self._frame - 1)
-
-        def _next_frame(self) -> None:
-            self.play_button.setChecked(False)
-            self._set_frame(self._frame + 1)
-
-        def _toggle_play(self, checked: bool) -> None:
-            if checked:
-                self.play_button.setText("Stop")
-                if self._frame >= n_frames - 1:
-                    self._set_frame(0)
-                self.timer.start()
-            else:
-                self.play_button.setText("Play")
-                self.timer.stop()
-
-        def _play_step(self) -> None:
-            if self._frame >= n_frames - 1:
-                self.play_button.setChecked(False)
-                return
-            self._set_frame(self._frame + 1)
-
-        def _update_actor_visibility(self) -> None:
-            self.arrow_actor.SetVisibility(bool(self.show_arrows_checkbox.isChecked()))
-            self.plotter.render()
-
-        def _apply_lighting_style(self) -> None:
-            fancy = bool(self.fancy_lighting_checkbox.isChecked())
-            curve_prop = self.curve_actor.GetProperty()
-            arrow_prop = self.arrow_actor.GetProperty()
-
-            if fancy:
-                curve_prop.SetAmbient(0.12)
-                curve_prop.SetDiffuse(0.92)
-                curve_prop.SetSpecular(0.25)
-                curve_prop.SetSpecularPower(18.0)
-                arrow_prop.SetAmbient(0.10)
-                arrow_prop.SetDiffuse(0.95)
-                arrow_prop.SetSpecular(0.10)
-                arrow_prop.SetSpecularPower(10.0)
-            else:
-                curve_prop.SetAmbient(0.75)
-                curve_prop.SetDiffuse(0.25)
-                curve_prop.SetSpecular(0.0)
-                curve_prop.SetSpecularPower(1.0)
-                arrow_prop.SetAmbient(0.75)
-                arrow_prop.SetDiffuse(0.25)
-                arrow_prop.SetSpecular(0.0)
-                arrow_prop.SetSpecularPower(1.0)
-
-            self.plotter.render()
-
-        def _export_animation_frames(self) -> None:
-            export_dir = npz_path.parent / f"{npz_path.stem}__export_frames"
-            export_dir.mkdir(parents=True, exist_ok=True)
-            width = len(str(n_frames - 1))
-
-            current_camera = self.plotter.camera_position
-            current_frame = self._frame
-            show_arrows = self.show_arrows_checkbox.isChecked()
-
-            self.play_button.setChecked(False)
-            self.setEnabled(False)
-            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-            try:
-                progress = QtWidgets.QProgressDialog(
-                    "Exporting PNG frames...",
-                    None,
-                    0,
-                    n_frames,
-                    self,
-                )
-                progress.setWindowTitle("Export animation")
-                progress.setMinimumDuration(0)
-                progress.setValue(0)
-                progress.show()
-
-                for k in range(n_frames):
-                    self._set_frame(k)
-                    self.plotter.camera_position = current_camera
-                    self.arrow_actor.SetVisibility(bool(show_arrows))
-                    self.plotter.render()
-
-                    out_path = export_dir / f"{npz_path.stem}_{k:0{width}d}.png"
-                    self.plotter.screenshot(str(out_path))
-                    progress.setValue(k + 1)
-                    QtWidgets.QApplication.processEvents()
-
-                progress.close()
-            finally:
-                self._set_frame(current_frame)
-                self.plotter.camera_position = current_camera
-                self.arrow_actor.SetVisibility(bool(show_arrows))
-                self.plotter.render()
-                QtWidgets.QApplication.restoreOverrideCursor()
-                self.setEnabled(True)
-
-            QtWidgets.QMessageBox.information(
-                self,
-                "Export complete",
-                f"Saved {n_frames} PNG frames to:\n{export_dir}",
-            )
-
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    window = CurveEvolutionWindow()
-    window.show()
-    app.exec()
+        app.run()
 
 
 if __name__ == "__main__":
