@@ -188,12 +188,14 @@ def wp_get_closest_points_to_mesh(points: Union[np.ndarray, torch.Tensor], wp_me
     wp.launch(kernel=wp_kernel_get_closest_points_to_mesh,
               dim=points_num,
               inputs=[wp.from_numpy(points, dtype=wp.vec3, device=device) if points_are_numpy else
-                      wp.from_torch(points, dtype=wp.vec3), wp_mesh.id],
+                      wp.from_torch(points, dtype=wp.vec3, device=device), wp_mesh.id],
               outputs=[closest_points, closest_distances, closest_gradients])
     if points_are_numpy:
         return closest_points.numpy().squeeze(), closest_distances.numpy().squeeze(), closest_gradients.numpy().squeeze()
     else:
-        return wp.to_torch(closest_points), wp.to_torch(closest_distances), wp.to_torch(closest_gradients)
+        return (wp.to_torch(closest_points, device=device),
+                wp.to_torch(closest_distances, device=device),
+                wp.to_torch(closest_gradients, device=device))
 
 
 def wp_get_closest_points_to_mesh_extra(points: Union[np.ndarray, torch.Tensor], wp_mesh: wp.Mesh,

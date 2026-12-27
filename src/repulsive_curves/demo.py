@@ -19,7 +19,6 @@ import mujoco as mj
 import mujoco.viewer
 from repulsive_curves.curve import Curve
 from repulsive_curves.repulsors import KnotRepulsor, LineRepulsor
-from repulsive_curves.utils.warp_utils import wp_geom_mesh_from_mj
 
 HEIGHT = 0.4
 RED = 'rgba="0.9 0.2 0.2 0.7" contype="0" conaffinity="0"'
@@ -107,24 +106,12 @@ def geom_world_bounds(model, data, geom_name) -> tuple[float, float]:
     return world.min(axis=0), world.max(axis=0)
 
 
-def geom_warn_if_open(mesh):
-    """The inside/outside test needs every edge to be shared by an even number of triangles."""
-    points, faces = mesh.points.numpy(), mesh.indices.numpy().reshape(-1, 3)
-    _, weld = np.unique(points.round(6), axis=0, return_inverse=True)  # merge duplicated vertices
-    faces = weld.reshape(-1)[faces]
-    edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
-    _, count = np.unique(edges, axis=0, return_counts=True)
-    if (count % 2).any():
-        print(f"WARNING: mesh is not watertight ({(count % 2).sum()} open edges); "
-              "inside/outside signs may be wrong")
-
-
 # low -> high energy: blue, cyan, green, yellow, red
 COLOR_STOPS = np.array([[0.10, 0.25, 0.90], [0.00, 0.80, 0.90], [0.20, 0.85, 0.20],
                         [1.00, 0.85, 0.00], [0.90, 0.05, 0.05]])
 
 
-def energy_colors(energy, color_max=None) -> np.ndarray:
+def energy_colors(energy: np.ndarray, color_max=None) -> np.ndarray:
     """
     RGB per edge. By default the scale is relative to the current frame (lowest
     edge blue, highest red). With color_max it is fixed: 0 blue, >= color_max red.
@@ -159,7 +146,7 @@ def draw_curve(model, data, planner, color_max=None):
 
 
 def make_scene(name, move, obstacle_type=OBSTACLE_CAD,
-               size=0.2, euler=(0, 0, 0),
+               size=1, euler=(0, 0, 0),
                device="cuda", color_max=None):
     """Returns (planner, model, data, tick) where tick(t, iters) advances one frame."""
     if name == "knot":
@@ -192,21 +179,14 @@ def make_scene(name, move, obstacle_type=OBSTACLE_CAD,
         data.mocap_pos[obst_mocap_id] = center + offset
         mj.mj_forward(model, data)
 
-        # Obstacle mesh
-        obst_mesh = wp_geom_mesh_from_mj(model, data, OBSTACLE_NAME, device)
-        geom_warn_if_open(obst_mesh)
-
         # Line planner with obstacle mesh
-        planner = LineRepulsor(obst_mesh, n=line.n, start=start, end=end, tube=tube)
-        obst_geom_id = model.geom(OBSTACLE_NAME).id
-        x0, R0 = data.geom_xpos[obst_geom_id].copy(), data.geom_xmat[obst_geom_id].reshape(3, 3).copy()
+        planner = LineRepulsor(model, data, OBSTACLE_NAME, n=line.n, start=start, end=end, tube=tube, device=device)
 
         def tick(t, iters):
             if move:
                 data.mocap_pos[obst_mocap_id] = [0.15 * np.sin(0.3 * t), -0.3 * np.cos(0.8 * t), HEIGHT - 0.02]
-            mj.mj_kinematics(model, data)  # apply dragging / animation to geom_xpos
-            R = data.geom_xmat[obst_geom_id].reshape(3, 3) @ R0.T  # motion since the mesh was built
-            planner.set_obstacle_pose(R, data.geom_xpos[obst_geom_id] - R @ x0)
+            mj.mj_kinematics(model, data)
+            planner.update_obstacle_transform()
             for _ in range(iters):
                 if not planner.iterate():
                     break
